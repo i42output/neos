@@ -251,7 +251,10 @@ namespace neos
                                 i.block = iCurrent;
                                 iFunction.values.push_back(std::move(i));
                                 auto const v = static_cast<value>(iFunction.values.size() - 1u);
-                                iFunction.blocks[iCurrent].code.push_back(v);
+                                auto& code = iFunction.blocks[iCurrent].code;
+                                if (code.capacity() == 0u)
+                                    code.reserve(4u);   // (most blocks have a few values: one allocation, not three)
+                                code.push_back(v);
                                 return v;
                             }
                             // (one value for each constant (a constant is where it is used))
@@ -808,13 +811,14 @@ namespace neos
                                                         {
                                                             auto const type = l < parameterCount ? (*fd.parameters)[l] : (*fd.locals)[l - parameterCount];
                                                             auto const local = frame.locals[l];
+                                                            // (a constant, or a local that its code does not read: not an operand (the deopt's
+                                                            // code has it from the deopt's description: see the code generator's deopt_slots))
                                                             if (local == optimizer::deopt::NoLocal)
-                                                                operands.push_back(add(type == I32 ? 0x41u : type == I64 ? 0x42u : type == F32 ? 0x43u : 0x44u, type, {},
-                                                                    frame.constants[l]));
+                                                                continue;
                                                             else if (local >= iLocals || iVariableTypes[local] != type)
                                                                 throw unsupported{ "deopt state" };
                                                             else if (l < frame.live.size() && !frame.live[l])
-                                                                operands.push_back(zero(type));
+                                                                continue;
                                                             else
                                                                 operands.push_back(read(static_cast<variable>(local), iCurrent));
                                                         }
@@ -830,9 +834,11 @@ namespace neos
                                                     throw unsupported{ "deopt state" };
                                                 operand_list operands;
                                                 operands.reserve(d.locals + d.depth + d.arguments);
-                                                // (a local that the function's own code does not read before it sets it: 0)
+                                                // (a local that the function's own code does not read before it sets it: 0, not an operand (see the code
+                                                // generator's deopt_slots))
                                                 for (std::uint32_t l = 0u; l < d.locals; ++l)
-                                                    operands.push_back(l < d.live.size() && !d.live[l] ? zero(iVariableTypes[l]) : read(static_cast<variable>(l), iCurrent));
+                                                    if (!(l < d.live.size() && !d.live[l]))
+                                                        operands.push_back(read(static_cast<variable>(l), iCurrent));
                                                 for (std::uint32_t e = 0u; e < d.depth; ++e)
                                                     operands.push_back(iStack[e]);
                                                 operands.insert(operands.end(), arguments.begin(), arguments.end());
@@ -864,12 +870,11 @@ namespace neos
                                                         auto const type = l < parameterCount ? (*fd.parameters)[l] : (*fd.locals)[l - parameterCount];
                                                         auto const local = frame.locals[l];
                                                         if (local == optimizer::deopt::NoLocal)
-                                                            operands.push_back(add(type == I32 ? 0x41u : type == I64 ? 0x42u : type == F32 ? 0x43u : 0x44u, type, {},
-                                                                frame.constants[l]));
+                                                            continue;
                                                         else if (local >= iLocals || iVariableTypes[local] != type)
                                                             throw unsupported{ "deopt state" };
                                                         else if (l < frame.live.size() && !frame.live[l])
-                                                            operands.push_back(zero(type));
+                                                            continue;
                                                         else
                                                             operands.push_back(read(static_cast<variable>(local), iCurrent));
                                                     }
@@ -1149,9 +1154,11 @@ namespace neos
                             {
                                 if (to.empty())
                                     return;
+                                // (a dead value's operands are not read again)
                                 for (auto& i : aFunction.values)
-                                    for (auto& o : i.operands)
-                                        o = resolved(o);
+                                    if (!i.dead)
+                                        for (auto& o : i.operands)
+                                            o = resolved(o);
                             }
                         };
 
@@ -1848,7 +1855,8 @@ namespace neos
                             return constants || bounds;
                         }
 
-                        bool fold_constants(function& aFunction)
+                        // (aEdges: set if a branch was folded (the blocks' edges changed: else the order and loops are as they were))
+                        bool fold_constants(function& aFunction, bool* aEdges = nullptr)
                         {
                             bool changed = false;
                             replacements replaced;
@@ -1902,6 +1910,8 @@ namespace neos
                                             i.op = Jump;
                                             i.operands.clear();
                                             changed = true;
+                                            if (aEdges != nullptr)
+                                                *aEdges = true;
                                         }
                                     }
                                     else if (i.op == Phi)
@@ -3251,6 +3261,19 @@ namespace neos
                                 }
                                 return constants01[aBit];
                             };
+                            // (each block's calls, stores and global sets (their places in its code): what enter looks at in the blocks
+                            // between a join and its dominator (the code's other values: not again for each join))
+                            std::vector<std::uint32_t> effectsAt(blocks.size() + 1u, 0u);
+                            std::vector<std::uint32_t> effects;
+                            for (std::uint32_t x = 0u; x < blocks.size(); ++x)
+                            {
+                                effectsAt[x] = static_cast<std::uint32_t>(effects.size());
+                                auto const& code = blocks[x].code;
+                                for (std::uint32_t n = 0u; n < code.size(); ++n)
+                                    if (auto const& i = values[code[n]]; i.call() || i.store() || i.op == 0x24u)
+                                        effects.push_back(n);
+                            }
+                            effectsAt[blocks.size()] = static_cast<std::uint32_t>(effects.size());
                             auto const enter = [&](std::uint32_t aBlock)
                             {
                                 auto const& b = blocks[aBlock];
@@ -3332,8 +3355,9 @@ namespace neos
                                                 onlyStores = false;
                                                 break;
                                             }
-                                            for (auto const& v : blocks[x].code)
+                                            for (auto e = effectsAt[x]; e < effectsAt[x + 1u]; ++e)
                                             {
+                                                auto const& v = blocks[x].code[effects[e]];
                                                 auto const& i = values[v];
                                                 if (i.dead)
                                                     continue;
@@ -7673,12 +7697,13 @@ namespace neos
                         eliminate_dead_code(aFunction);
                         // (finish: after the blocks' edges may have changed (folding a branch; inverting one), else they are as it left them)
                         bool edges = false;
+                        // (the blocks' order after their edges change (folding a branch; inverting one): the other folds change values only)
                         for (int pass = 0; pass < 4; ++pass)
                         {
                             bool changed = cached();
                             changed = changes(fold_known_bits(aFunction)) || changed;
-                            changed = changes(fold_constants(aFunction)) || changed;
-                            if (changed || edges)
+                            changed = changes(fold_constants(aFunction, &edges)) || changed;
+                            if (edges)
                                 order_blocks(aFunction);
                             changed = changes(simplify(aFunction)) || changed;
                             edges = invert_branches(aFunction);
@@ -7701,8 +7726,8 @@ namespace neos
                             edges = true;
                         for (int pass = 0; pass < 2; ++pass)
                         {
-                            bool const changed = changes(fold_constants(aFunction));
-                            if (changed || edges)
+                            bool const changed = changes(fold_constants(aFunction, &edges));
+                            if (edges)
                                 order_blocks(aFunction);
                             edges = false;
                             if (!changed)
@@ -7785,8 +7810,8 @@ namespace neos
                             {
                                 bool changed = cached();
                                 changed = changes(fold_known_bits(aFunction)) || changed;
-                                changed = changes(fold_constants(aFunction)) || changed;
-                                if (changed || edges)
+                                changed = changes(fold_constants(aFunction, &edges)) || changed;
+                                if (edges)
                                     order_blocks(aFunction);
                                 edges = false;
                                 changed = changes(simplify(aFunction)) || changed;

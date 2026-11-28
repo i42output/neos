@@ -153,14 +153,18 @@ namespace neos
                         std::size_t size() const noexcept { return iCount; }
                         void reserve(std::size_t aCount)
                         {
-                            while (aCount * 4u > iKeys.size() * 3u)
-                                grow();
+                            // (the table made once at its size (not each size's table made, filled and copied up to it))
+                            auto size = iKeys.empty() ? std::size_t{ 64u } : iKeys.size();
+                            while (aCount * 4u > size * 3u)
+                                size *= 2u;
+                            if (size != iKeys.size())
+                                grow(size);
                         }
                     private:
                         std::size_t slot(std::uint64_t aKey) const noexcept { return static_cast<std::size_t>((aKey * 0x9E3779B97F4A7C15ull) >> 32u) & iMask; }
-                        void grow()
+                        void grow(std::size_t aSize = 0u)
                         {
-                            auto const size = iKeys.empty() ? std::size_t{ 64u } : iKeys.size() * 2u;
+                            auto const size = aSize != 0u ? aSize : iKeys.empty() ? std::size_t{ 64u } : iKeys.size() * 2u;
                             std::vector<std::uint64_t> keys(size, Empty);
                             std::vector<V> values(size);
                             std::swap(keys, iKeys);

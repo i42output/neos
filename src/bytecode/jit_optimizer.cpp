@@ -43,6 +43,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 #include <cstdio>
 #include <cstdlib>
@@ -464,9 +465,11 @@ namespace neos
                                 // (inlined calls refer to their contexts while calls within them are inlined: they do not move)
                                 iInlines.reserve(iOptions.maxInlineDepth + 1u);
                                 iMaxTokens = std::min(iOptions.maxTokens, (f.codeEnd - f.codeBegin) * iOptions.maxGrowth + 4000u);
+                                limit_changed();
                                 {
-                                    // (room for the code and its inlined calls (they are not copied as the output grows))
-                                    auto const room = std::min<std::size_t>(iMaxTokens, 2u * (f.codeEnd - f.codeBegin) + 1024u);
+                                    // (room for the code and its inlined calls up to the limit of live tokens (they are not copied as the output
+                                    // grows; memory that is not used is not touched))
+                                    auto const room = iMaxTokens;
                                     iOut.reserve(room);
                                     iOrigins.reserve(room);
                                     iDeleted.reserve(room);
@@ -510,7 +513,7 @@ namespace neos
                                 iOut.push_back(aToken);
                                 iOrigins.push_back(iOrigin);
                                 iDeleted.push_back(false);
-                                if (too_large())
+                                if (iOut.size() > iTooLargeAt)  // (too_large())
                                     iInliningOff = true;
                                 return iOut.size() - 1u;
                             }
@@ -520,6 +523,11 @@ namespace neos
                             {
                                 return iOut.size() - iDeletions.size() > iMaxTokens || iOut.size() > 3u * iMaxTokens;
                             }
+                            // (the size of the output beyond which it is too large (see too_large), for the deletions so far)
+                            void limit_changed()
+                            {
+                                iTooLargeAt = std::min(iMaxTokens + iDeletions.size(), 3u * iMaxTokens);
+                            }
                             void erase(std::size_t aBegin, std::size_t aEnd)
                             {
                                 for (auto i = aBegin; i < aEnd; ++i)
@@ -528,6 +536,7 @@ namespace neos
                                         iDeleted[i] = true;
                                         iDeletions.push_back(i);
                                     }
+                                limit_changed();
                             }
                             static std::uint64_t const_token(std::uint8_t aType, std::uint64_t aBits)
                             {
@@ -774,9 +783,10 @@ namespace neos
                                 own.position = iInlines[0].site;
                                 own.arguments = arguments_of(iInlines[0]);
                                 own.depth = iInlines[0].depth;
-                                for (std::uint32_t l = 0u; l < ownLocals; ++l)
-                                    own.locals.push_back(l);
+                                own.locals.resize(ownLocals);
+                                std::iota(own.locals.begin(), own.locals.end(), 0u);
                                 own.constants.assign(ownLocals, 0u);
+                                frames.reserve(iInlines.size() + 1u);
                                 frames.push_back(std::move(own));
                                 for (std::size_t j = 0u; j < framed; ++j)
                                 {
@@ -850,9 +860,10 @@ namespace neos
                                 own.position = iInlines.empty() ? aPosition : iInlines[0].site;
                                 own.arguments = iInlines.empty() ? aArguments : arguments_of(iInlines[0]);
                                 own.depth = iInlines.empty() ? height : iInlines[0].depth;
-                                for (std::uint32_t l = 0u; l < ownLocals; ++l)
-                                    own.locals.push_back(l);
+                                own.locals.resize(ownLocals);
+                                std::iota(own.locals.begin(), own.locals.end(), 0u);
                                 own.constants.assign(ownLocals, 0u);
+                                frames.reserve(iInlines.size() + 1u);
                                 frames.push_back(std::move(own));
                                 for (std::size_t j = 0u; j < iInlines.size(); ++j)
                                 {
@@ -1976,6 +1987,7 @@ namespace neos
                                     if (iDeletions[d] < aSnapshot.out)
                                         iDeleted[iDeletions[d]] = false;
                                 iDeletions.resize(aSnapshot.deletions);
+                                limit_changed();
                                 iDeleted.resize(aSnapshot.out);
                                 iStack = aSnapshot.stack;
                                 undo_known(aSnapshot.knowledgeLog);
@@ -2401,6 +2413,7 @@ namespace neos
                                 std::vector<bool> const& emplace(std::uint32_t aFunction, std::vector<bool>&& aSet) { return sets.emplace(aFunction, std::move(aSet)).first->second; }
                             } iParametersSet;   ///< (see parameters_set)
                             std::size_t iMaxTokens = 0u;
+                            std::size_t iTooLargeAt = 0u;   ///< (see limit_changed)
                             std::size_t iInlined = 0u;
                             std::size_t iFolded = 0u;
                             std::set<std::pair<std::uint32_t, std::uint64_t>> iAssumed;     ///< (see result::assumed)

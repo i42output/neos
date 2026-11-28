@@ -7574,6 +7574,41 @@ namespace neos
                         // (a deopt (see optimizer::deopt): its values to the thread's deopt buffer; reported; this frame left (as its epilogue
                         // leaves it); the function's frame made as the baseline's code has it where it makes the call (its locals, its
                         // operand stack's slots and the call's arguments from the buffer); then the baseline's code that makes the call)
+                        // (a deopt's values in its buffer, in order (see ssa's builder): a constant (its bits), or the next of the deopt's
+                        // operands (none): its frames' locals (a constant, or one that the frame's code does not read after the call: 0), and
+                        // operand stacks, then the call's arguments (or, after it, its results); one for the function's own frame: its locals
+                        // (one it does not read before it sets it: 0), operand stack and the call's arguments)
+                        std::vector<std::optional<std::uint64_t>> const& deopt_slots(optimizer::deopt const& aDeopt)
+                        {
+                            auto& slots = iDeoptSlots;
+                            slots.clear();
+                            if (aDeopt.frames.empty())
+                            {
+                                for (std::uint32_t l = 0u; l < aDeopt.locals; ++l)
+                                    slots.push_back(l < aDeopt.live.size() && !aDeopt.live[l] ? std::optional<std::uint64_t>{ 0u } : std::nullopt);
+                                slots.resize(slots.size() + aDeopt.depth + aDeopt.arguments);
+                                return slots;
+                            }
+                            for (auto const& frame : aDeopt.frames)
+                            {
+                                auto const& fd = iModule.functions.at(frame.function);
+                                auto const parameterCount = fd.parameters->size();
+                                for (std::size_t l = 0u; l < frame.locals.size(); ++l)
+                                {
+                                    auto const type = l < parameterCount ? (*fd.parameters)[l] : (*fd.locals)[l - parameterCount];
+                                    bool const narrow = type == ssa::I32 || type == ssa::F32;
+                                    if (frame.locals[l] == optimizer::deopt::NoLocal)
+                                        slots.push_back(narrow ? (frame.constants[l] & 0xFFFFFFFFull) : frame.constants[l]);
+                                    else if (l < frame.live.size() && !frame.live[l])
+                                        slots.push_back(0u);
+                                    else
+                                        slots.push_back(std::nullopt);
+                                }
+                                slots.resize(slots.size() + frame.depth);
+                            }
+                            slots.resize(slots.size() + (aDeopt.returned ? aDeopt.results : aDeopt.arguments));
+                            return slots;
+                        }
                         void deopt_exit(value v)
                         {
                             auto const& i = f.values[v];
@@ -7591,10 +7626,25 @@ namespace neos
                             bool const shared = d.frames.empty() && (iDeoptCommonFrame == nullptr || iDeoptCommonFrame == &frame);
                             a.load(true, R11, R15, ContextDeoptBuffer);
                             std::optional<std::uint64_t> raxConstant;   // (the constant that rax has (for the next value that is the same))
-                            for (std::size_t o = 0u; o < i.operands.size(); ++o)
+                            auto const& slots = deopt_slots(d);
+                            std::size_t next = 0u;
+                            for (std::size_t o = 0u; o < slots.size(); ++o)
                             {
-                                auto const x = i.operands[o];
                                 auto const disp = 8 * static_cast<std::int32_t>(o);
+                                if (slots[o])
+                                {
+                                    // (a constant of the deopt's description)
+                                    if (raxConstant != *slots[o])
+                                    {
+                                        a.mov_ri(RAX, *slots[o], true);
+                                        raxConstant = *slots[o];
+                                    }
+                                    a.store(true, R11, disp, RAX);
+                                    continue;
+                                }
+                                if (next >= i.operands.size())
+                                    throw unsupported{ "deopt state" };
+                                auto const x = i.operands[next++];
                                 auto const type = f.values[x].type;
                                 bool const narrow = type == ssa::I32 || type == ssa::F32;
                                 if (constant(x))
@@ -7632,6 +7682,8 @@ namespace neos
                                     a.store(true, R11, disp, RAX);
                                 }
                             }
+                            if (next != i.operands.size())
+                                throw unsupported{ "deopt state" };
                             std::size_t continuation = 0u;
                             if (shared)
                             {
@@ -9877,6 +9929,7 @@ namespace neos
                         // the frame it makes)
                         std::optional<std::size_t> iDeoptCommon;
                         compiled_module::deopt_frame const* iDeoptCommonFrame = nullptr;
+                        std::vector<std::optional<std::uint64_t>> iDeoptSlots;  // (deopt_slots' (reused))
                         std::int32_t iFrameBelowPushed = 0;
                         std::int32_t iOutgoing = 0;
                         std::vector<std::size_t> iBlockLabels;     ///< (each block's label (one in the order))
@@ -10465,9 +10518,9 @@ namespace neos
                         aJob.version = std::make_unique<compiled_module::tier_version>();
                         aJob.version->function = f;
                         aJob.version->sites = r.sites;
-                        aJob.version->deopts = r.deopts;
+                        aJob.version->deopts = std::move(r.deopts);   // (the version's are the ones that the code is made from (see deopts_live))
                         aJob.version->speculated = r.speculated;
-                        aJob.version->deoptCounts.assign(r.deopts.size(), 0u);
+                        aJob.version->deoptCounts.assign(aJob.version->deopts.size(), 0u);
                         aJob.phases[0] = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - aJob.start).count());
                         aJob.rewritten = true;
                         return true;
@@ -10488,21 +10541,21 @@ namespace neos
                         return m.liveness.try_emplace(f, std::move(found)).first->second;
                     }
 
-                    void deopts_live(compiled_module const& m, std::uint32_t f, optimizer::result& r)
+                    void deopts_live(compiled_module const& m, std::uint32_t f, std::vector<optimizer::deopt>& aDeopts)
                     {
-                        if (!r.deopts.empty())
+                        if (!aDeopts.empty())
                         {
                             std::vector<std::size_t> positions;
-                            for (auto const& x : r.deopts)
+                            for (auto const& x : aDeopts)
                                 if (x.frames.empty())
                                     positions.push_back(x.call);
                             auto live = optimizer::live_locals(*liveness_of(m, f), positions);
-                            for (std::size_t k = 0u, p = 0u; k < r.deopts.size(); ++k)
-                                if (r.deopts[k].frames.empty())
-                                    r.deopts[k].live = std::move(live[p++]);
+                            for (std::size_t k = 0u, p = 0u; k < aDeopts.size(); ++k)
+                                if (aDeopts[k].frames.empty())
+                                    aDeopts[k].live = std::move(live[p++]);
                             // (and each frame's (its function's code after its call))
                             std::map<std::uint32_t, std::vector<std::pair<optimizer::deopt::frame*, std::size_t>>> framesOf;
-                            for (auto& x : r.deopts)
+                            for (auto& x : aDeopts)
                                 for (auto& frame : x.frames)
                                     framesOf[frame.function].emplace_back(&frame, frame.position);
                             for (auto& [function, frames] : framesOf)
@@ -10531,7 +10584,10 @@ namespace neos
                         try
                         {
                             auto const from = std::chrono::steady_clock::now();
-                            deopts_live(*aJob.module, f, r);
+                            // (the version's deopts (its code's: their values do not include the locals that are not live (see the code
+                            // generator's deopt_slots)))
+                            auto& deopts = aJob.version->deopts;
+                            deopts_live(*aJob.module, f, deopts);
                             std::optional<ssa::osr_entry> osr;
                             if (aJob.osrLoop != NoOsrLoop)
                             {
@@ -10541,7 +10597,7 @@ namespace neos
                                 osr->parameters = *d.functions[f].parameters;
                                 osr->parameters.insert(osr->parameters.end(), d.functions[f].locals->begin(), d.functions[f].locals->end());
                             }
-                            auto function = ssa::build(d, f, r.tokens, r.locals, r.origins, r.deopts, osr ? &*osr : nullptr);
+                            auto function = ssa::build(d, f, r.tokens, r.locals, r.origins, deopts, osr ? &*osr : nullptr);
                             function.assume = aJob.options.assume;
                             function.assumed = r.assumed;
                             auto const built_at = std::chrono::steady_clock::now();
@@ -10681,7 +10737,7 @@ namespace neos
                         {
                             if (m.verbose != 0u && m.backend)
                                 std::fprintf(stderr, "[tier2] f%u: baseline code generator (%s)\n", f, aJob.why.c_str());
-                            if (!r.deopts.empty())
+                            if (!version->deopts.empty())
                             {
                                 // (the baseline's code generator has no deopts: optimized again without them)
                                 aJob.options.deopt = false;
@@ -10819,13 +10875,16 @@ namespace neos
                         }
                     private:
                         // (iMutex held: the threads, if not yet started (one for each processor but the program's, at most 8: optimizations
-                        // are made sooner (a program's functions are optimized as it starts, while it runs their baseline code)))
+                        // are made sooner (a program's functions are optimized as it starts, while it runs their baseline code));
+                        // NEOS_TIER2_THREADS: their number)
                         void start()
                         {
                             if (iStarted)
                                 return;
                             auto const processors = std::thread::hardware_concurrency();
-                            auto const threads = std::clamp<unsigned>(processors > 1u ? processors - 1u : 1u, 1u, 8u);
+                            auto threads = std::clamp<unsigned>(processors > 1u ? processors - 1u : 1u, 1u, 8u);
+                            if (auto const text = std::getenv("NEOS_TIER2_THREADS"); text != nullptr && *text != '\0')
+                                threads = static_cast<unsigned>(std::clamp<long long>(std::strtoll(text, nullptr, 10), 1, 64));
                             for (unsigned t = 0u; t < threads; ++t)
                                 std::thread{ [this]() { run(); } }.detach();
                             iStarted = true;
@@ -11142,6 +11201,23 @@ namespace neos
                         ++state.compiles;
                         auto job = prepare_optimization(m, f);
                         job->osrLoop = aLoop;
+                        // (the code before the loop is not the entry's (see ssa::osr_entry): its calls are made, neither inlined (code
+                        // that would not run) nor left at (a deopt there on the path to the loop (e.g. a property cache's miss that
+                        // inlined code would always take) would leave the loop unreachable: no code))
+                        {
+                            auto const& fd = m.description.functions[f];
+                            auto const& tokens = *m.description.tokens;
+                            for (std::size_t p = fd.codeBegin; p < aLoop && p < fd.codeEnd;)
+                            {
+                                auto const op = static_cast<std::uint8_t>(tokens[p]);
+                                if (op == 0x10u || op == 0x11u)
+                                {
+                                    job->options.noDeopt.insert(p);
+                                    job->options.noInline.insert(p);
+                                }
+                                p += 1u + immediate_count(op, tokens, p);
+                            }
+                        }
                         if (rewrite_optimization(*job))
                             generate_optimization(*job);
                         if (!job->optimizing)

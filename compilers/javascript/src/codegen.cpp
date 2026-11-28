@@ -1587,6 +1587,8 @@ namespace neos::compilers::javascript
         // (neos::keeps: such code need not load and test it again after the calls it makes). An entry's shape is a cached load, so
         // the word's address is a constant in code that knows the site)
         // (an entry that has no shape (not used, or a dictionary's): none)
+        // (the word's address from the shape's 32 bits (the entry's shape is the receiver's, a 32-bit word): within the region, so the
+        // load is not checked, and code that does not keep the shape (a stub's own code) does not make it)
         get(aEntry);
         site_load(opcode::I64LoadMem, layout::SiteShape);
         op(opcode::I64Eqz);
@@ -1597,7 +1599,7 @@ namespace neos::compilers::javascript
         {
             get(aShape);
             get(aEntry);
-            site_load(opcode::I64LoadMem, layout::SiteShape);
+            site_load(opcode::I64LoadMem32U, layout::SiteShape);
             i64(static_cast<std::int64_t>(layout::ValueUnitShift));
             op(opcode::I64Shl);
             op(opcode::I64LoadMem);
