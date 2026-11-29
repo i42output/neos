@@ -7517,16 +7517,38 @@ namespace neos
                         }
 
                         // (an unchecked access (of a 64 bit address) whose address is a value shifted left by 1 to 3 bits: the value, scaled
-                        // (see Scaled: the same address, as the shift wraps))
+                        // (see Scaled: the same address, as the shift wraps); one whose address is (only) the sum of two values shifted left
+                        // by the same 1 to 3 bits: their sum, scaled (x << k + y << k is (x + y) << k, as both wrap))
                         void fold_scaled_indexes(function& aFunction)
                         {
                             auto& values = aFunction.values;
+                            current_uses(aFunction);
+                            auto const shifted = [&](value aValue) -> std::uint64_t
+                            {
+                                auto const& x = values[aValue];
+                                if (x.dead || x.op != 0x86u || x.type != I64 || x.operands.size() != 2u || !values[x.operands[1]].constant() || values[x.operands[0]].constant())
+                                    return 0u;
+                                auto const shift = values[x.operands[1]].imm0 & 63u;
+                                return shift >= 1u && shift <= 3u ? shift : 0u;
+                            };
+                            bool changed = false;
                             for (auto b : aFunction.order)
                                 for (auto v : aFunction.blocks[b].code)
                                 {
                                     auto& i = values[v];
                                     if (i.dead || !(i.load() || i.store()) || (i.flags & Unchecked) == 0u || (i.flags & Scaled) != 0u || (i.imm0 >> 32u) == 0u || i.operands.empty())
                                         continue;
+                                    if (auto& sum = values[i.operands[0]]; !sum.dead && sum.op == 0x7Cu && sum.type == I64 && sum.operands.size() == 2u && aFunction.uses[i.operands[0]] == 1u)
+                                    {
+                                        auto const shift = shifted(sum.operands[0]);
+                                        if (shift != 0u && shifted(sum.operands[1]) == shift)
+                                        {
+                                            sum.operands = { values[sum.operands[0]].operands[0], values[sum.operands[1]].operands[0] };
+                                            i.flags = static_cast<std::uint8_t>(i.flags | (shift << ScaledShift));
+                                            changed = true;
+                                            continue;
+                                        }
+                                    }
                                     auto const& a = values[i.operands[0]];
                                     if (a.dead || a.op != 0x86u || a.type != I64 || a.operands.size() != 2u || !values[a.operands[1]].constant())
                                         continue;
@@ -7536,6 +7558,8 @@ namespace neos
                                     i.flags = static_cast<std::uint8_t>(i.flags | (shift << ScaledShift));
                                     i.operands[0] = a.operands[0];
                                 }
+                            if (changed)
+                                aFunction.usesCurrent = false;
                         }
 
                         // (a store (that cannot trap) that a later store in its block (that cannot trap) to the same address (its base and

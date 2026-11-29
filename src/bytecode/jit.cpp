@@ -454,7 +454,7 @@ namespace neos
                         std::uint32_t arguments = 0u;
                         std::int32_t argumentsAt = 0;   ///< (its arguments' offset in the outgoing area (an import's: after the shadow space))
                         std::vector<deopt_slot> stack;
-                        std::uint32_t const* made = nullptr;    ///< (a call of a function with a frame of its own: the times the code has
+                        std::uint64_t const* made = nullptr;    ///< (a call of a function with a frame of its own: the times the code has
                                                                 ///< made it (see callFlags))
                     };
                     std::vector<deopt_frame> deoptFrames;
@@ -463,7 +463,7 @@ namespace neos
                     // leaves (deopts) at a call that has never been made (or once, see ColdMade; once its function has been called often
                     // enough, see warm_function),
                     // rather than inline it (as V8's optimizing compiler leaves where its feedback says that code has not run))
-                    std::deque<std::uint32_t> callFlags;
+                    std::deque<std::uint64_t> callFlags;
                     std::int32_t tierCalls = 0;                         ///< (the calls before a function is optimized)
                     // (deoptFrames and deoptPoints: added to as functions are compiled (see lazy), while optimizations are made in the
                     // background (which read them))
@@ -492,14 +492,14 @@ namespace neos
                         std::vector<std::pair<std::size_t, std::size_t>> callSites;
                         std::vector<std::pair<std::size_t, deopt_point>> deoptPoints;
                         deopt_frame frame;
-                        std::unique_ptr<std::deque<std::uint32_t>> callFlags;
+                        std::unique_ptr<std::deque<std::uint64_t>> callFlags;
                     };
                     bool precompile = false;
                     std::mutex precompileMutex;
                     std::vector<std::unique_ptr<precompiled_function>> precompiled;
                     std::uint32_t precompileNext = 0u;
                     std::size_t precompiledBytes = 0u;
-                    std::vector<std::unique_ptr<std::deque<std::uint32_t>>> precompiledCallFlags;
+                    std::vector<std::unique_ptr<std::deque<std::uint64_t>>> precompiledCallFlags;
                 };
 
                 void compiled_module_deleter::operator()(compiled_module* aModule) const
@@ -1288,6 +1288,16 @@ namespace neos
                             lengthenable();
                             emit8(0xFFu);
                             emit8(0x0Cu);
+                            emit8(0x25u);
+                            emit32(aAddress);
+                        }
+                        // (inc qword [address] (an absolute address that a sign extended disp32 is): REX.W ff /0 with SIB, no base, no index)
+                        void inc_abs64(std::uint32_t aAddress)
+                        {
+                            lengthenable();
+                            emit8(0x48u);
+                            emit8(0xFFu);
+                            emit8(0x04u);
                             emit8(0x25u);
                             emit32(aAddress);
                         }
@@ -2390,7 +2400,7 @@ namespace neos
                             compiled_module::deopt_frame frame;
                         };
                         // (aCallFlags: where its calls' flags are (see compiled_module::callFlags; null: the module's))
-                        void generate_lazy(compiled_module& aModule, std::uint32_t aFunction, lazy_function& aOutput, std::deque<std::uint32_t>* aCallFlags = nullptr)
+                        void generate_lazy(compiled_module& aModule, std::uint32_t aFunction, lazy_function& aOutput, std::deque<std::uint64_t>* aCallFlags = nullptr)
                         {
                             iIndirect = aModule.indirect.data();
                             iLazy = true;
@@ -2780,6 +2790,14 @@ namespace neos
                             std::uint64_t events;
                         };
                         std::optional<stored_slot> iStoredSlot;
+                        // (a constant just stored from a register (no code since): the register has it (see store_entry))
+                        struct stored_constant
+                        {
+                            std::uint64_t bits;
+                            int reg;
+                            std::uint64_t events;
+                        };
+                        std::optional<stored_constant> iStoredConstant;
                         void stored_from(int aBase, std::int32_t aDisp, int aReg)
                         {
                             if (aBase == RBP)
@@ -3022,11 +3040,18 @@ namespace neos
                                     std::uint64_t const bits = is_wide(aEntry.type) ? aEntry.bits : (aEntry.bits & 0xFFFFFFFFull);
                                     if (bits <= 0x7FFFFFFFull || (is_wide(aEntry.type) && fits_i32(static_cast<std::int64_t>(bits))))
                                         a.store_imm(true, aBase, aDisp, static_cast<std::int32_t>(bits));
+                                    else if (iStoredConstant && iStoredConstant->bits == bits && iStoredConstant->events == a.events())
+                                    {
+                                        // (the same constant as the store just made (e.g. locals made undefined): from its register)
+                                        a.store(true, aBase, aDisp, iStoredConstant->reg);
+                                        iStoredConstant->events = a.events();
+                                    }
                                     else
                                     {
                                         auto const t = alloc(false);
                                         a.mov_ri(t, bits, true);
                                         a.store(true, aBase, aDisp, t);
+                                        iStoredConstant = stored_constant{ bits, t, a.events() };
                                         release_reg(false, t);
                                     }
                                 }
@@ -4973,7 +4998,7 @@ namespace neos
                             a.bind(*d.returnLabel);
                             d.point.continued = true;
                         }
-                        // (a deopt point's call, in a function with a frame of its own: its count is incremented (to at most its greatest) when
+                        // (a deopt point's call, in a function with a frame of its own: its count (64 bits: it does not wrap) is incremented when
                         // it is made (here: where a deopt resumes too), see compiled_module::callFlags; rax is free (the call's arguments are in
                         // the outgoing area))
                         void call_made(compiled_module::deopt_point& aPoint)
@@ -4984,13 +5009,11 @@ namespace neos
                             aPoint.made = &iCallFlags->back();
                             if (auto const address = reinterpret_cast<std::uint64_t>(aPoint.made); address <= 0x7FFFFFFFull)
                             {
-                                a.alu_abs32_i8(7, static_cast<std::uint32_t>(address), -1);    // (cmp dword [address], ~0: carry unless it is its greatest)
-                                a.alu_abs32_i8(2, static_cast<std::uint32_t>(address), 0);     // (adc dword [address], 0)
+                                a.inc_abs64(static_cast<std::uint32_t>(address));
                                 return;
                             }
                             a.mov_ri(RAX, reinterpret_cast<std::uint64_t>(aPoint.made), true);
-                            a.alu_mi(7, false, RAX, 0, -1);     // (cmp dword [rax], ~0: carry unless it is its greatest)
-                            a.alu_mi(2, false, RAX, 0, 0);      // (adc dword [rax], 0)
+                            a.alu_mi(0, true, RAX, 0, 1);       // (add qword [rax], 1)
                         }
                         // call_indirect (of a function of the program (the table is its functions) of a type; its index is the last 
                         // operand): its index and type checked against the table (see compiled_module::indirect), then called as call calls
@@ -6399,7 +6422,7 @@ namespace neos
                         bool iLazy = false;
                         bool iOsr = false;      ///< (loops that a call can continue in optimized code from: see loop_counter)
                         std::vector<pending_deopt_point> iDeoptPoints;
-                        std::deque<std::uint32_t>* iCallFlags = nullptr;   ///< (see compiled_module::callFlags)
+                        std::deque<std::uint64_t>* iCallFlags = nullptr;   ///< (see compiled_module::callFlags)
                         std::uint32_t iFunctionIndex = 0u;
                         // function state
                         function_description const* iFunction = nullptr;
@@ -11099,7 +11122,7 @@ namespace neos
                             try
                             {
                                 auto output = std::make_unique<compiled_module::precompiled_function>();
-                                output->callFlags = std::make_unique<std::deque<std::uint32_t>>();
+                                output->callFlags = std::make_unique<std::deque<std::uint64_t>>();
                                 code_generator::lazy_function compiled;
                                 code_generator generator{ m.description, true };
                                 generator.generate_lazy(m, aFunction, compiled, output->callFlags.get());
@@ -11701,8 +11724,8 @@ namespace neos
                                     struck.insert(aVersion->deopts[k].call);
                             m.struck[f].clear();
                             for (auto const call : struck)
-                                if (++m.deoptStrikes[f][call] >= DeoptStrikes)
-                                    m.noDeopt[f].insert(call);
+                                if (++m.deoptStrikes[f][call] >= DeoptStrikes || aVersion->osrLoop != NoOsrLoop)
+                                    m.noDeopt[f].insert(call);  // (at once for a loop's entry code: made again on the program's thread)
                                 else if (m.noDeopt[f].find(call) == m.noDeopt[f].end())
                                     m.struck[f].push_back(call);
                             if (aVersion->osrLoop != NoOsrLoop)

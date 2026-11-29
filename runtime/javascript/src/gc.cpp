@@ -115,6 +115,9 @@ namespace neos::javascript_runtime
         // (address space after the region, never committed: compiled code's accesses of a cell (a handle's offset and a field's) are 
         // within the region and this, so that an optimizing tier can prove them within the memory (and not check them))
         constexpr std::size_t GuardSize = std::size_t{ 1u } << 20u;
+        // (new pages are committed this much at a time (a multiple of the pages' size), aligned: the size of an x86-64 huge page (see
+        // region::region))
+        constexpr std::size_t CommitChunk = std::size_t{ 2u } << 20u;
         constexpr std::size_t MaxSmall = 4096u;
         static_assert(RegionSize >> heap::HandleShift <= std::size_t{ 1u } << 32u);     // (a handle is 32 bits)
         static_assert(neos::language::javascript::layout::HandleShift == heap::HandleShift);
@@ -196,8 +199,27 @@ namespace neos::javascript_runtime
             }
             region()
             {
-                iBase = reserve(RegionSize + GuardSize, PageSize);
+                iBase = reserve(RegionSize + GuardSize, CommitChunk);
                 gRegionBase = iBase;
+#if !defined(_WIN32)
+                // (new pages: committed CommitChunk at a time, as huge pages (NEOS_JS_HUGE_PAGES=1, the default: one page fault for each
+                // instead of one for each 4 KB, which the first runs of a program that allocates much (its heap growing to its size)
+                // otherwise take tens of thousands of; and fewer TLB misses), or filled in at once (2: 4 KB pages, without a fault for
+                // each); 0: committed as they are used, faulted in as they are first touched)
+                // (not while pages are quarantined (collector stress, see collector::collector): a page given back is not used again,
+                // and one in a huge page does not go back to the system)
+                std::uint64_t huge = 1u;
+                if (auto const text = std::getenv("NEOS_JS_HUGE_PAGES"); text != nullptr && *text != '\0')
+                    huge = std::strtoull(text, nullptr, 10);
+                else if (auto const stress = std::getenv("NEOS_JS_GC_STRESS"); stress != nullptr && std::strtoull(stress, nullptr, 10) != 0u)
+                    huge = 0u;
+                else if (auto const quarantine = std::getenv("NEOS_JS_GC_QUARANTINE"); quarantine != nullptr && std::strtoull(quarantine, nullptr, 10) != 0u)
+                    huge = 0u;
+                if (huge == 1u)
+                    ::madvise(iBase, RegionSize, MADV_HUGEPAGE);
+                iChunks = huge != 0u;
+                iPopulate = huge == 2u;
+#endif
                 iPages = reinterpret_cast<page_info*>(reserve(PageCount * sizeof(page_info), PageSize));
                 commit_information(1u);
                 // (the first page is reserved (offset 0 (handle 0) is no cell))
@@ -224,7 +246,19 @@ namespace neos::javascript_runtime
                 auto const page = iHigh.load(std::memory_order_relaxed);
                 if ((page + aCount) * PageSize > RegionSize)
                     throw std::bad_alloc{};
-                commit(iBase + page * PageSize, aCount * PageSize);
+                if (!iChunks)
+                    commit(iBase + page * PageSize, aCount * PageSize);
+                else if (page + aCount > iCommitted)
+                {
+                    constexpr std::size_t chunk = CommitChunk / PageSize;
+                    auto const committed = std::min<std::size_t>(PageCount, (page + aCount + chunk - 1u) / chunk * chunk);
+                    commit(iBase + iCommitted * PageSize, (committed - iCommitted) * PageSize);
+#if !defined(_WIN32) && defined(MADV_POPULATE_WRITE)
+                    if (iPopulate)
+                        ::madvise(iBase + iCommitted * PageSize, (committed - iCommitted) * PageSize, MADV_POPULATE_WRITE);
+#endif
+                    iCommitted = committed;
+                }
                 commit_information(page + aCount);
                 iHigh.store(page + aCount, std::memory_order_release);
                 return page;
@@ -280,6 +314,9 @@ namespace neos::javascript_runtime
             page_info* iPages = nullptr;
             std::size_t iInformation = 0u;
             std::atomic<std::size_t> iHigh = 1u;
+            bool iChunks = false;               ///< (new pages committed CommitChunk at a time)
+            bool iPopulate = false;             ///< (... and filled in at once)
+            std::size_t iCommitted = 0u;        ///< (with iChunks: the pages committed: [0, iCommitted))
             std::mutex iMutex;
             std::map<std::size_t, std::size_t> iFree;   ///< (pages given back: first, count)
         };
