@@ -1274,6 +1274,33 @@ namespace neos
                             }
                         }
                         void sub_rsp_imm32(std::int32_t aImm) { op_rr({ 0x81 }, true, 5, RSP); emit32(static_cast<std::uint32_t>(aImm)); }
+                        // (mov rax (aW; else eax), [address] (an absolute address of 64 bits): a1 with moffs64)
+                        void load_rax_absolute(bool aW, std::uint64_t aAddress)
+                        {
+                            if (aW)
+                                emit8(0x48u);
+                            emit8(0xA1u);
+                            emit64(aAddress);
+                        }
+                        // (dec dword [address] (an absolute address that a sign extended disp32 is): ff /1 with SIB, no base, no index)
+                        void dec_abs32(std::uint32_t aAddress)
+                        {
+                            lengthenable();
+                            emit8(0xFFu);
+                            emit8(0x0Cu);
+                            emit8(0x25u);
+                            emit32(aAddress);
+                        }
+                        // (op dword [address], imm8 (an absolute address that a sign extended disp32 is): 83 /op with SIB, no base, no index)
+                        void alu_abs32_i8(int aOp, std::uint32_t aAddress, std::int8_t aImm)
+                        {
+                            lengthenable();
+                            emit8(0x83u);
+                            emit8(static_cast<std::uint8_t>(0x04u | (aOp << 3)));
+                            emit8(0x25u);
+                            emit32(aAddress);
+                            emit8(static_cast<std::uint8_t>(aImm));
+                        }
                         // (cmp [base + index * scale + disp], imm (aWidth: 1, 4 or 8 bytes; aIndex -1: none))
                         void cmp_mi(unsigned aWidth, int aBase, int aIndex, std::int32_t aDisp, unsigned aScale, std::int32_t aImm)
                         {
@@ -2745,6 +2772,31 @@ namespace neos
                             }
                         }
                         // load an entry's value into a general purpose register (aWide: 64 bits)
+                        // (a frame slot just stored from a register (no code since): the register has its value (see slot_load))
+                        struct stored_slot
+                        {
+                            std::int32_t disp;
+                            int reg;
+                            std::uint64_t events;
+                        };
+                        std::optional<stored_slot> iStoredSlot;
+                        void stored_from(int aBase, std::int32_t aDisp, int aReg)
+                        {
+                            if (aBase == RBP)
+                                iStoredSlot = stored_slot{ aDisp, aReg, a.events() };
+                        }
+                        // (a frame slot's integer: from the register that it was just stored from, if it has it (a value stored, then loaded
+                        // again, e.g. a local set and then read))
+                        void slot_load(bool aW, int aDst, std::int32_t aDisp)
+                        {
+                            if (iStoredSlot && iStoredSlot->disp == aDisp && iStoredSlot->events == a.events())
+                            {
+                                if (!aW || iStoredSlot->reg != aDst)
+                                    a.mov_rr(aW, aDst, iStoredSlot->reg);
+                                return;
+                            }
+                            a.load(aW, aDst, RBP, aDisp);
+                        }
                         void load_gpr(entry const& aEntry, int aDst)
                         {
                             bool const w = is_wide(aEntry.type);
@@ -2764,11 +2816,11 @@ namespace neos
                                             a.mov_rr(true, aDst, l.reg);
                                     }
                                     else
-                                        a.load(w, aDst, RBP, l.disp);
+                                        slot_load(w, aDst, l.disp);
                                 }
                                 break;
                             case kind::Slot:
-                                a.load(w, aDst, RBP, aEntry.disp);
+                                slot_load(w, aDst, aEntry.disp);
                                 break;
                             case kind::Reg:
                                 if (is_float(aEntry.type))
@@ -2981,6 +3033,7 @@ namespace neos
                                 break;
                             case kind::Reg:
                                 a.store(true, aBase, aDisp, aEntry.reg);
+                                stored_from(aBase, aDisp, aEntry.reg);
                                 break;
                             case kind::Local:
                                 if (iLocals[aEntry.local].pinned)
@@ -2994,6 +3047,7 @@ namespace neos
                                     auto const t = alloc(false);
                                     load_gpr(aEntry, t);
                                     a.store(true, aBase, aDisp, t);
+                                    stored_from(aBase, aDisp, t);
                                     release_reg(false, t);
                                 }
                                 break;
@@ -3237,7 +3291,9 @@ namespace neos
                                 auto& local = iLocals[l];
                                 if (is_float(local.type))
                                 {
-                                    if (xmms < std::size(PinnedXmms))
+                                    // (System V: the pinned xmms are saved around calls (see save_pinned_xmms), so only for locals used more
+                                    // than the calls)
+                                    if (xmms < std::size(PinnedXmms) && (Windows || tScore[l] > 2u * calls))
                                     {
                                         local.pinned = true;
                                         local.reg = PinnedXmms[xmms++];
@@ -3372,15 +3428,26 @@ namespace neos
                             a.barrier();
                             auto const cold = a.new_label();
                             auto const resume = a.new_label();
-                            a.mov_ri(RAX, reinterpret_cast<std::uint64_t>(&iLoopCounters[iFunctionIndex]), true);
-                            a.emit8(0xFFu);     // dec dword [rax]
-                            a.emit8(0x08u);
+                            // (the counters at absolute addresses that a disp32 is, if they are: no register for them)
+                            if (auto const counter = reinterpret_cast<std::uint64_t>(&iLoopCounters[iFunctionIndex]); counter <= 0x7FFFFFFFull)
+                                a.dec_abs32(static_cast<std::uint32_t>(counter));
+                            else
+                            {
+                                a.mov_ri(RAX, counter, true);
+                                a.emit8(0xFFu);     // dec dword [rax]
+                                a.emit8(0x08u);
+                            }
                             a.jcc(E, cold);
                             if (osr && iOsrPending != nullptr)
                             {
                                 // (a loop within it made the function optimized: the call continues in its optimized code from here)
-                                a.mov_ri(RAX, reinterpret_cast<std::uint64_t>(&iOsrPending[iFunctionIndex]), true);
-                                a.alu_mi(7, false, RAX, 0, 0);
+                                if (auto const pending = reinterpret_cast<std::uint64_t>(&iOsrPending[iFunctionIndex]); pending <= 0x7FFFFFFFull)
+                                    a.alu_abs32_i8(7, static_cast<std::uint32_t>(pending), 0);
+                                else
+                                {
+                                    a.mov_ri(RAX, pending, true);
+                                    a.alu_mi(7, false, RAX, 0, 0);
+                                }
                                 a.jcc(NE, cold);
                             }
                             a.barrier();
@@ -4227,6 +4294,24 @@ namespace neos
                                 default: break;
                                 }
                             }
+                            if (aW && rhs.k == kind::Const && !fits_i32(static_cast<std::int64_t>(rhs.bits)))
+                            {
+                                // (a constant of 64 bits that is not an immediate (e.g. a tag): compared from the code's constants, not
+                                // moved into a register)
+                                auto const l = operand_of(lhs, false);
+                                int reg = l.reg;
+                                if (l.k != operand::Reg)
+                                {
+                                    reg = temp(false);
+                                    load_gpr(lhs, reg);
+                                }
+                                a.alu_rip(7, true, reg, a.constant(rhs.bits));
+                                release(lhs);
+                                release(rhs);
+                                release_temps();
+                                push_cond(aCc);
+                                return;
+                            }
                             auto l = operand_of(lhs, false);
                             auto const r = operand_of(rhs, true);
                             if (l.k == operand::Mem && r.k == operand::Mem)
@@ -4897,6 +4982,12 @@ namespace neos
                                 return;
                             iCallFlags->push_back(0u);
                             aPoint.made = &iCallFlags->back();
+                            if (auto const address = reinterpret_cast<std::uint64_t>(aPoint.made); address <= 0x7FFFFFFFull)
+                            {
+                                a.alu_abs32_i8(7, static_cast<std::uint32_t>(address), -1);    // (cmp dword [address], ~0: carry unless it is its greatest)
+                                a.alu_abs32_i8(2, static_cast<std::uint32_t>(address), 0);     // (adc dword [address], 0)
+                                return;
+                            }
                             a.mov_ri(RAX, reinterpret_cast<std::uint64_t>(aPoint.made), true);
                             a.alu_mi(7, false, RAX, 0, -1);     // (cmp dword [rax], ~0: carry unless it is its greatest)
                             a.alu_mi(2, false, RAX, 0, 0);      // (adc dword [rax], 0)
@@ -5667,6 +5758,14 @@ namespace neos
                                 throw unsupported{ "invalid global index" };
                             auto const type = (*iModule.globalTypes)[aIndex];
                             auto const t = alloc(false);
+                            if (t == RAX && !is_float(type) && globals_of(iModule, aIndex) == ContextGlobals)
+                            {
+                                // (the module's globals do not move (an extension that would need more than their room is refused): at
+                                // their address, one load)
+                                a.load_rax_absolute(is_wide(type), reinterpret_cast<std::uint64_t>(iModule.globals->data() + aIndex));
+                                push_reg(type, t);
+                                return;
+                            }
                             a.load(true, t, R15, globals_of(iModule, aIndex));
                             if (is_float(type))
                             {
@@ -6610,6 +6709,29 @@ namespace neos
                             iBlockStart.assign(f.blocks.size(), 0u);
                             iBlockEnd.assign(f.blocks.size(), 0u);
                             auto const cold = cold_blocks();
+                            // (how often each block runs for each call, estimated (see allocate's often))
+                            std::vector<double> frequency(f.blocks.size(), 0.0);
+                            {
+                                std::vector<std::uint32_t> position(f.blocks.size(), ~std::uint32_t{});
+                                for (std::uint32_t i = 0u; i < f.order.size(); ++i)
+                                    position[f.order[i]] = i;
+                                for (auto b : f.order)
+                                {
+                                    auto const& block = f.blocks[b];
+                                    double sum = b == f.order.front() ? 1.0 : 0.0;
+                                    for (auto q : block.predecessors)
+                                    {
+                                        if (position[q] >= position[b])
+                                            continue;
+                                        auto const& pred = f.blocks[q];
+                                        std::size_t hot = 0u;
+                                        for (auto s : pred.successors)
+                                            hot += cold[s] ? 0u : 1u;
+                                        sum += frequency[q] * (pred.loopDepth > block.loopDepth || cold[b] || hot == 0u ? 1.0 : 1.0 / static_cast<double>(hot));
+                                    }
+                                    frequency[b] = std::min(sum, 1.0);
+                                }
+                            }
                             std::uint32_t p = 2u;
                             for (auto b : f.order)
                             {
@@ -6627,7 +6749,7 @@ namespace neos
                                     if (!f.values[v].dead && is_call(f.values[v]))
                                     {
                                         iCalls.push_back(iPosition[v]);
-                                        iCallWeights.push_back(static_cast<double>(1u << (3u * std::min<std::uint32_t>(f.blocks[b].loopDepth, 4u))) / (cold[b] ? 16.0 : 1.0));
+                                        iCallWeights.push_back(frequency[b] * static_cast<double>(1u << (3u * std::min<std::uint32_t>(f.blocks[b].loopDepth, 4u))) / (cold[b] ? 16.0 : 1.0));
                                         if (!cold[b])
                                             iHotCalls.push_back(iPosition[v]);
                                     }
@@ -6852,6 +6974,47 @@ namespace neos
                                     }
                                 }
                             }
+                            // (each value's uses as often as they run (estimated: a branch's successors that are not cold share how often it
+                            // runs, a loop's exits run as often as the code in the loop that leaves it): a callee saved register that no interval
+                            // has had yet is saved and restored on every call, so not for a value whose uses run less often than that (code that
+                            // seldom runs: its slot))
+                            std::vector<double> often;
+                            auto const find_often = [&]()
+                            {
+                                often.assign(f.values.size(), 0.0);
+                                auto const cold = cold_blocks();
+                                std::vector<double> frequency(f.blocks.size(), 0.0);
+                                std::vector<std::uint32_t> position(f.blocks.size(), ~std::uint32_t{});
+                                for (std::uint32_t i = 0u; i < f.order.size(); ++i)
+                                    position[f.order[i]] = i;
+                                for (auto b : f.order)
+                                {
+                                    auto const& block = f.blocks[b];
+                                    double sum = b == f.order.front() ? 1.0 : 0.0;
+                                    for (auto p : block.predecessors)
+                                    {
+                                        if (position[p] >= position[b])
+                                            continue;
+                                        auto const& pred = f.blocks[p];
+                                        std::size_t hot = 0u;
+                                        for (auto s : pred.successors)
+                                            hot += cold[s] ? 0u : 1u;
+                                        sum += frequency[p] * (pred.loopDepth > block.loopDepth || cold[b] || hot == 0u ? 1.0 : 1.0 / static_cast<double>(hot));
+                                    }
+                                    frequency[b] = std::min(sum, 1.0) * static_cast<double>(1u << (3u * std::min<std::uint32_t>(block.loopDepth, 4u))) / (cold[b] ? 16.0 : 1.0);
+                                }
+                                for (auto b : f.order)
+                                    for (auto v : f.blocks[b].code)
+                                    {
+                                        auto const& x = f.values[v];
+                                        if (x.dead)
+                                            continue;
+                                        often[v] += frequency[b];
+                                        for (auto o : x.operands)
+                                            if (o != ssa::None && o < often.size())
+                                                often[o] += frequency[b];
+                                    }
+                            };
                             // (each value that only a phi uses: the phi (see the hints below))
                             std::vector<value> phiUser(f.values.size(), ssa::None);
                             for (auto b : f.order)
@@ -6928,10 +7091,18 @@ namespace neos
                                     iLocations[i->v] = iLocations[p];
                                     continue;
                                 }
+                                auto const unsaved = [&](int aReg)
+                                {
+                                    if (!calleeSaved(i->xmm, aReg) || (i->xmm ? iUsedCalleeXmms[aReg] : iUsedCalleeGprs[aReg]))
+                                        return false;
+                                    if (often.empty())
+                                        find_often();   // (once, when first needed)
+                                    return often[i->v] < 4.0;
+                                };
                                 auto const pick = [&](int const* aRegs, std::size_t aCount)
                                 {
                                     for (std::size_t r = 0u; r < aCount && reg < 0; ++r)
-                                        if (free[aRegs[r]] && !(callerSavedWorse && !calleeSaved(i->xmm, aRegs[r])))
+                                        if (free[aRegs[r]] && !(callerSavedWorse && !calleeSaved(i->xmm, aRegs[r])) && !unsaved(aRegs[r]))
                                             reg = aRegs[r];
                                 };
                                 // (a phi: the register of one of its operands (no move on that edge), if it is free; a value that only a phi
@@ -9723,7 +9894,8 @@ namespace neos
                             if (x.op == 0x28u || x.op == 0x2Du || x.op == 0x2Fu)
                                 return true;
                             if (x.op >= 0x45u && x.op <= 0x66u)
-                                return true;    // (a comparison's: setcc and movzx (32 bits))
+                                return true;    // (a comparison's: setcc and movzx (32 bits))                            if ((x.op >= 0x6Au && x.op <= 0x6Cu) || (x.op >= 0x71u && x.op <= 0x78u) || x.op == 0xA7u)
+                                return true;    // (an i32's arithmetic, logic, shift or wrap: an instruction of 32 bits (see integer, conversion))
                             if (x.op != ssa::Phi || aDepth >= 3u || x.operands.empty())
                                 return false;
                             for (auto o : x.operands)
