@@ -139,8 +139,9 @@ target_include_directories(ffi PUBLIC "$<BUILD_INTERFACE:${FFI_GENERATED}>" PRIV
 target_compile_definitions(ffi PUBLIC FFI_STATIC_BUILD)
 set_property(TARGET ffi PROPERTY POSITION_INDEPENDENT_CODE ON)
 if(MSVC)
-    # (libffi.lib, the name its users' #pragma comment(lib) gives, in every configuration; the static C runtime, as neos)
-    set_target_properties(ffi PROPERTIES OUTPUT_NAME libffi DEBUG_POSTFIX ""
+    # (libffi.lib, and libffid.lib for Debug (both installed in one folder), the name its users' #pragma comment(lib) gives;
+    # the static C runtime, as neos)
+    set_target_properties(ffi PROPERTIES OUTPUT_NAME libffi DEBUG_POSTFIX "d"
         MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     target_compile_definitions(ffi PRIVATE _CRT_SECURE_NO_WARNINGS)
 endif()
